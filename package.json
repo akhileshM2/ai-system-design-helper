@@ -14,15 +14,20 @@
     "@langchain/langgraph": "^1.4.8",
     "@langchain/tavily": "^1.2.0",
     "@langchain/textsplitters": "^1.0.1",
+    "@langfuse/otel": "^6.2.0",
+    "@langfuse/tracing": "^6.2.0",
+    "@opentelemetry/sdk-node": "^0.223.3",
     "@supabase/supabase-js": "^2.110.8",
     "@types/dotenv": "^8.2.3",
     "dotenv": "^17.4.2",
     "mammoth": "^1.12.0",
     "openai": "^6.49.0",
     "pdf-parse": "^2.4.5",
+    "vitest": "^5.1.2",
     "zod": "^4.4.3"
   },
   "devDependencies": {
-    "@types/pdf-parse": "^1.1.5"
+    "@types/pdf-parse": "^1.1.5",
+    "deepeval": "^0.9.26"
   }
 }

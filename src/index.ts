@@ -1,16 +1,22 @@
-import { Annotation, StateGraph, START, END } from "@langchain/langgraph";
+﻿import { Annotation, StateGraph, START, END } from "@langchain/langgraph";
 import z from "zod"
 import { TavilySearch } from "@langchain/tavily"
 import { openai, supabase } from "./config";
 import { zodResponseFormat } from "openai/helpers/zod.mjs";
 import dotenv from "dotenv";
 import * as readline from "readline";
+import { sdk } from "./instrumentation";
+import { startActiveObservation, startObservation } from "./observability";
 
 dotenv.config()
 
 const GraphState = Annotation.Root({
     messages: Annotation<any[]>({
         reducer: (x, y) => x.concat(y),
+        default: () => []
+    }),
+    retrievalContext: Annotation<string[]>({
+        reducer: (_, y) => y,
         default: () => []
     }),
     next: Annotation<string>({
@@ -20,7 +26,7 @@ const GraphState = Annotation.Root({
 })
 
 const routeSchema = z.object({
-    next: z.enum(["retrieval_agent", "search_agent", "synthesizer_agent", "coding_agent", "FINISH"])
+    next: z.enum(["retrieval_agent", "search_agent", "synthesizer_agent", "FINISH"])
 })
 
 function openAIFormat(messages: any[]) {
@@ -69,53 +75,89 @@ async function supervisorNode(state: typeof GraphState.State) {
 async function retrievalNode(state: typeof GraphState.State) {
     const query = state.messages[state.messages.length - 1].content
 
-    const embeddingResponse = await openai.embeddings.create({
-        model: "text-embedding-ada-002",
-        input: query
-    })
-
-    const embeddings = embeddingResponse.data[0].embedding
-    const { data, error } = await supabase.rpc("match_design_documents", {
-        query_embedding: embeddings,
-        match_threshold: 0.50,
-        match_count: 1
-    })
-
-    if (error) {
-        console.error("Supabase error:", error)
-    }
-
-    const match = data && data.length > 0 ? data[0].content : "No specific movie context found.";
-
-    const systemPrompt = `You are a helpful movie assistant. 
-        Answer the user's question using ONLY the provided context. 
-        If the context is empty, say you don't know.\n\nContext:\n${match}`;
-
-    const messages = [
-        {
-            role: "system",
-            content: systemPrompt
+    const span = startObservation("retrieval", {
+        input: {
+            query
         },
-        ...openAIFormat(state.messages)
-    ]
+        metadata: {
+            model: "text-embedding-ada-002",
+            match_count: 1,
+            match_threshold: 0.5
+        }
+    }, { asType: "retriever" })
 
-    const response = await openai.chat.completions.create({
-        model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-        messages: messages as any,
-        temperature: 0.65,
-        frequency_penalty: 0.5,
-    })
+    try {
+        const embeddingResponse = await openai.embeddings.create({
+            model: "text-embedding-ada-002",
+            input: query
+        })
 
-    const responseText = response.choices[0].message.content
+        const embeddings = embeddingResponse.data[0].embedding
+        const { data, error } = await supabase.rpc("match_design_documents", {
+            query_embedding: embeddings,
+            match_threshold: 0.50,
+            match_count: 1
+        })
 
-    return {
-        messages: [
-            { 
-                role: "assistant",
-                content: responseText,
-                name: "retrieval_agent"
-            }
+        if (error) {
+            throw error
+        }
+
+        const retrievalContext: string[] = (data ?? [])
+            .map((row: any) => row.content)
+            .filter(Boolean)
+
+        const match = retrievalContext.length > 0
+            ? retrievalContext.join("\n\n---\n\n")
+            : "No specific movie context found."
+
+        const systemPrompt = `You are a helpful movie assistant. 
+            Answer the user's question using ONLY the provided context. 
+            If the context is empty, say you don't know.\n\nContext:\n${match}`;
+
+        const messages = [
+            {
+                role: "system",
+                content: systemPrompt
+            },
+            ...openAIFormat(state.messages)
         ]
+
+        const response = await openai.chat.completions.create({
+            model: process.env.OPENAI_MODEL || "gpt-4o-mini",
+            messages: messages as any,
+            temperature: 0.65,
+            frequency_penalty: 0.5,
+        })
+
+        const responseText = response.choices[0].message.content
+
+        span.update({
+            output: {
+                hasMatch: !!data?.length,
+                returnedRows: data?.length ?? 0,
+                responseLength: responseText?.length ?? 0
+            }
+        })
+        span.end()
+
+        return {
+            messages: [
+                {
+                    role: "assistant",
+                    content: responseText,
+                    name: "retrieval_agent"
+                }
+            ],
+            retrievalContext
+        }
+    } catch (error: any) {
+        span.update({
+            level: "ERROR",
+            statusMessage: error?.message ?? "retrieval failed"
+        })
+        span.end()
+        throw error
     }
 }
 
@@ -125,19 +167,45 @@ async function searchNode(state: typeof GraphState.State) {
     })
     const originalQuery = state.messages[0].content
 
-    const searchResults = await searchTool.invoke({
-        query: originalQuery
-    })
+    const span = startObservation("search", {
+        input: {
+            query: originalQuery
+        },
+        metadata: {
+            provider: "tavily",
+            maxResults: 2
+        }
+    }, { asType: "tool" })
 
-    return {
-        messages: [
-            { 
-                role: "assistant",
-                content: `Web Search Result:\n${searchResults}`,
-                name: "search_agent"
+    try {
+        const searchResults = await searchTool.invoke({
+            query: originalQuery
+        })
+
+        span.update({
+            output: {
+                resultCount: Array.isArray(searchResults) ? searchResults.length : undefined
             }
-        ]
-    } 
+        })
+        span.end()
+
+        return {
+            messages: [
+                {
+                    role: "assistant",
+                    content: `Web Search Result:\n${JSON.stringify(searchResults, null, 2)}`,
+                    name: "search_agent"
+                }
+            ]
+        }
+    } catch(error: any) {
+        span.update({
+            level: "ERROR",
+            statusMessage: error?.message ?? "search failed"
+        })
+        span.end()
+        throw error
+    }
 }
 
 async function synthesizeNode(state: typeof GraphState.State) {
@@ -154,33 +222,59 @@ async function synthesizeNode(state: typeof GraphState.State) {
         ...openAIFormat(state.messages)
     ]
 
-    const response = await openai.chat.completions.create({
+    const span = startObservation("synthesize", {
+        input: {
+            messageCount: messages.length
+        },
         model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-        temperature: 0.2,
-        messages: messages as any,
-        stream: true
-    })
-
-    console.log("\n🎯 FINAL ANSWER:\n")
-
-    let fullResponse = ""
-    for await (const chunk of response) {
-        const token = chunk.choices[0]?.delta?.content || ""
-        if (token) {
-            process.stdout.write(token)
-            fullResponse += token
+        metadata: {
+            temperature: 0.2
         }
-    }
-    console.log("\n")
+    }, { asType: "generation" })
 
-    return {
-        messages: [
-            {
-                role: "assistant",
-                content: fullResponse,
-                name: "synthesizer_agent"
+    try {
+        const response = await openai.chat.completions.create({
+            model: process.env.OPENAI_MODEL || "gpt-4o-mini",
+            temperature: 0.2,
+            messages: messages as any,
+            stream: true
+        })
+
+        console.log("\n🎯 FINAL ANSWER:\n")
+
+        let fullResponse = ""
+        for await (const chunk of response) {
+            const token = chunk.choices[0]?.delta?.content || ""
+            if (token) {
+                process.stdout.write(token)
+                fullResponse += token
             }
-        ]
+        }
+        console.log("\n")
+
+        span.update({
+            output: {
+                responseLength: fullResponse.length
+            }
+        })
+        span.end()
+
+        return {
+            messages: [
+                {
+                    role: "assistant",
+                    content: fullResponse,
+                    name: "synthesizer_agent"
+                }
+            ]
+        }
+    } catch (error: any) {
+        span.update({
+            level: "ERROR",
+            statusMessage: error?.message ?? "synthesize failed"
+        })
+        span.end()
+        throw error
     }
 }
 
@@ -202,21 +296,47 @@ export const workflow = new StateGraph(GraphState)
 
 export const app = workflow.compile()
 
-export async function askSystemDesignAgent(query: String) {
-    try {
-        const result = await app.invoke({
-            messages: [{
-                role: "user",
-                content: query
-            }]
+export async function askSystemDesignAgent(query: string) {
+    return startActiveObservation("system-design-helper-request", async (trace) => {
+        trace.update({
+            input: { query },
+            metadata: {
+                status: "started"
+            }
         })
 
-        const finalMessage = result.messages[result.messages.length - 1]
-        return finalMessage.content
-    } catch(error) {
-        console.error("Agent execution failed:", error)
-        throw error
-    }
+        try {
+            const result = await app.invoke({
+                messages: [{
+                    role: "user",
+                    content: query
+                }]
+            })
+
+            const finalMessage = result.messages[result.messages.length - 1]
+            trace.update({
+                output: finalMessage.content,
+                metadata: {
+                    status: "success"
+                }
+            })
+            return {
+                answer: finalMessage.content,
+                retrievalContext: result.retrievalContext ?? []
+            }
+        } catch(error: any) {
+            trace.update({
+                level: "ERROR",
+                statusMessage: error?.message ?? "Unknown error",
+                metadata: {
+                    status: "error",
+                    error: error?.message ?? "Unknown error"
+                }
+            })
+            console.error("Agent execution failed:", error)
+            throw error
+        }
+    }, { asType: "agent" })
 }
 
 const rl = readline.createInterface({
@@ -227,6 +347,19 @@ const rl = readline.createInterface({
 console.log("🚀 LangGraph Agent Initialized.")
 
 const EXIT_COMMANDS = ["end", "done", "exit"]
+let isShuttingDown = false
+
+async function shutdownAndClose() {
+    if (isShuttingDown) return
+    isShuttingDown = true
+    try {
+        await sdk.shutdown()
+    } catch (error) {
+        console.error("Failed to shutdown instrumentation:", error)
+    } finally {
+        rl.close()
+    }
+}
 
 function promptUser() {
     rl.question("\n💬 Enter your query: ", async (userQuery) => {
@@ -235,7 +368,7 @@ function promptUser() {
 
         if (EXIT_COMMANDS.includes(trimmedQuery.toLowerCase())) {
             console.log("👋 Exiting. Goodbye!")
-            rl.close()
+            await shutdownAndClose()
             return
         }
 
